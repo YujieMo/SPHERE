@@ -324,7 +324,21 @@ class MAGMSOSEncoder(nn.Module):
         alpha_eff = self._alpha_eff()
         out = 0
         for b in range(self.B):
-            ob = self._branch_fwd(x, adjs, self.coef[b], alpha_eff[b], self.beta[b], nP, use_ckpt=use_ckpt)
+            if use_ckpt and self.training and x.requires_grad:
+                ob = _ckpt(
+                    lambda _x, _c, _a, _bt: self._branch_fwd(
+                        _x, adjs, _c, _a, _bt, nP, use_ckpt=True
+                    ),
+                    x,
+                    self.coef[b],
+                    alpha_eff[b],
+                    self.beta[b],
+                    use_reentrant=False,
+                )
+            else:
+                ob = self._branch_fwd(
+                    x, adjs, self.coef[b], alpha_eff[b], self.beta[b], nP, use_ckpt=use_ckpt
+                )
             out = out + ob
         return out
 

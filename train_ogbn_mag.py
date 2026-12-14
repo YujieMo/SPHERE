@@ -9,6 +9,8 @@ import argparse
 import os
 import sys
 
+os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'max_split_size_mb:128')
+
 REPO_ROOT = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, os.path.join(REPO_ROOT, 'src'))
 
