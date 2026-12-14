@@ -1,5 +1,5 @@
-"""Core SPHERE neural architectures: relation-aware spatial encoder, contractive M-SOS spectral
-filter, and unified dual-view self-supervised model.
+"""Core SPHERE neural architectures: relation-aware spatial encoder, contractive multi-branch
+sum-of-squares (M-SOS) spectral filter, and unified dual-view self-supervised model.
 """
 import numpy as np
 import torch
@@ -69,7 +69,11 @@ class SpatialEncoder(nn.Module):
 
     def _layer1(self, graph, features, ntype):
         vecs = [
-            F.relu(self.rel_lin['0' + r](torch.spmm(graph[ntype][j], features[self.node_idx[r.split('-')[1]]])))
+            F.relu(
+                self.rel_lin['0' + r](
+                    torch.spmm(graph[ntype][j], features[self.node_idx[r.split('-')[1]]])
+                )
+            )
             for j, r in enumerate(self.nt_rel[ntype])
         ]
         return torch.mean(torch.stack(vecs, dim=0), dim=0)
@@ -85,45 +89,6 @@ class SpatialEncoder(nn.Module):
         agg = torch.mean(torch.stack(vecs, dim=0), dim=0)
         out = self.fc(torch.hstack((agg, features[self.node_idx[self.tgt]])))
         return out[: self.num_target]
-
-
-class DeepResSpatialEncoder(nn.Module):
-    """Multi-layer residual heterogeneous spatial encoder (L >= 3) for depth control experiments."""
-
-    def __init__(self, in_dim, hid_dim, out_dim, nt_rel, node_idx, num_target, num_layers=4):
-        super().__init__()
-        self.nt_rel = nt_rel
-        self.node_idx = node_idx
-        self.num_target = int(num_target)
-        self.num_layers = int(num_layers)
-        self.tgt = [t for t in nt_rel if int(node_idx[t].min()) == 0][0]
-
-        self.in_proj = nn.Linear(in_dim, hid_dim)
-        self.layers = nn.ModuleList()
-        self.norms = nn.ModuleList()
-        for _ in range(self.num_layers):
-            md = nn.ModuleDict()
-            for _, rels in nt_rel.items():
-                for r in rels:
-                    md[r] = nn.Linear(hid_dim, hid_dim, bias=False)
-            self.layers.append(md)
-            self.norms.append(nn.LayerNorm(hid_dim))
-        self.fc = nn.Linear(hid_dim + in_dim, out_dim)
-        _init_xavier(self)
-
-    def forward(self, graph, features):
-        h = F.relu(self.in_proj(features))
-        for l in range(self.num_layers):
-            nxt = torch.zeros_like(h)
-            for nt, rels in self.nt_rel.items():
-                vecs = [
-                    F.relu(self.layers[l][r](torch.spmm(graph[nt][j], h[self.node_idx[r.split('-')[1]]])))
-                    for j, r in enumerate(rels)
-                ]
-                nxt[self.node_idx[nt]] = torch.mean(torch.stack(vecs, dim=0), dim=0)
-            h = self.norms[l](h + nxt)
-        idx_t = self.node_idx[self.tgt]
-        return self.fc(torch.cat([h[idx_t], features[idx_t]], dim=1))[: self.num_target]
 
 
 class TypeFeatureAlign(nn.Module):
@@ -200,7 +165,6 @@ class MSOSSpeEncoder(nn.Module):
         self.L = int(L)
         self.K = int(K)
         self.B = int(B)
-        self.bounded = True
         self.lis = {k: list(lis[k]) for k in range(1, self.L + 1)}
         self.lis_t = {k: list(lis_t[k]) for k in range(1, self.L + 1)}
 
@@ -209,7 +173,6 @@ class MSOSSpeEncoder(nn.Module):
         self.lin1.bias.data.fill_(0.0)
         self.drop = nn.Dropout(dropout)
 
-        # Coherent-sign multi-branch initialization for the exact low-order part E_{L,b}
         n_exact = 1 + sum(len(v) for v in self.lis.values())
         bound = np.sqrt(3.0 / n_exact)
         T0 = np.random.uniform(-bound, bound, n_exact)
@@ -226,8 +189,6 @@ class MSOSSpeEncoder(nn.Module):
                 self.coef.mul_(0.1)
                 self.coef[:, 0] = 1.0 / np.sqrt(self.B)
 
-        # Contractive symmetric type-degree normalization:
-        #   alpha_eff[b, k, r] = gamma * tanh(u[b, k, r]) / sqrt(d_out(s(r)) * d_in(t(r)))
         nr = len(self.rels)
         d_out, d_in = {}, {}
         for r in self.rels:
@@ -305,43 +266,6 @@ class MSOSSpeEncoder(nn.Module):
         return self.apply_op(x, x_adjs)
 
 
-class EnumeratedSpeEncoder(nn.Module):
-    """Enumerated non-commutative polynomial square filter (used for the enum control)."""
-
-    def __init__(self, emb_dim, h_dim, lis, lis_t, K, dropout, identity_init=False):
-        super().__init__()
-        self.K = int(K)
-        self.lis = lis
-        self.lis_t = lis_t
-        self.lin1 = nn.Linear(emb_dim, h_dim)
-        nn.init.xavier_uniform_(self.lin1.weight.data)
-        self.lin1.bias.data.fill_(0.0)
-        self.drop = nn.Dropout(dropout)
-
-        n_terms = 1 + sum(len(lis[k]) for k in range(1, self.K + 1))
-        bound = np.sqrt(3.0 / n_terms)
-        T = np.random.uniform(-bound, bound, n_terms)
-        T = T / np.sum(np.abs(T))
-        self.coef = nn.Parameter(torch.tensor(T, dtype=torch.float32))
-        if identity_init:
-            with torch.no_grad():
-                self.coef.mul_(0.1)
-                self.coef[0] = 1.0
-
-    @staticmethod
-    def _normalize(x):
-        x = (x - x.mean(1, keepdim=True)) / x.std(1, keepdim=True)
-        return torch.where(torch.isnan(x), torch.zeros_like(x), x)
-
-    def apply_op(self, x, x_adjs):
-        y = enum_apply(x, x_adjs, self.lis, self.coef, self.K)
-        return enum_apply(y, x_adjs, self.lis_t, self.coef, self.K)
-
-    def forward(self, x_fea, x_adjs):
-        x = self.drop(self._normalize(F.relu(self.lin1(x_fea))))
-        return self.apply_op(x, x_adjs)
-
-
 class SPHEREModel(nn.Module):
     """Unified SPHERE model co-training spatial and spectral views with operator regularization."""
 
@@ -361,7 +285,6 @@ class SPHEREModel(nn.Module):
         alpha_reg=0.05,
         w_op=2.0,
         op_probes=64,
-        op_hinge=False,
     ):
         super().__init__()
         self.spa_encoder = spa_encoder
@@ -374,7 +297,6 @@ class SPHEREModel(nn.Module):
         self.alpha_reg = float(alpha_reg)
         self.w_op = float(w_op)
         self.op_probes = int(op_probes)
-        self.op_hinge = bool(op_hinge)
 
         self.spa_proj_head = ProjectionHead(spa_dim, spa_dim, spa_dim, dropout=0.0)
         self.spe_proj_head = ProjectionHead(spe_dim, spe_dim, spe_dim, dropout=spe_dropout)
@@ -408,14 +330,6 @@ class SPHEREModel(nn.Module):
         loss = self.w_cploss * loss
 
         if self.w_op > 0 and self.training:
-            rho, rho2 = operator_cosine(
-                self,
-                graph,
-                adjs_spe,
-                seed=seed,
-                epoch=epoch,
-                m=self.op_probes,
-                hinge=self.op_hinge,
-            )
+            _, rho2 = operator_cosine(self, graph, adjs_spe, seed=seed, epoch=epoch, m=self.op_probes)
             loss = loss + self.w_op * rho2
         return loss, z_spa, z_spe

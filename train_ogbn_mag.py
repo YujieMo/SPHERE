@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""SPHERE full-graph training & evaluation on million-node ogbn-mag (1.94M nodes, Table 4 & Table 5).
+"""SPHERE full-graph training & evaluation on million-node ogbn-mag (1.94M nodes, Table 4).
 
 Examples:
     python train_ogbn_mag.py --seeds 0-4 --device cuda:0 --data_root ./data
-    python train_ogbn_mag.py --variant asym_2k --seeds 0-4 --device cuda:0
+    python train_ogbn_mag.py --eval_ckpt checkpoints/ogbn_mag.pt --device cuda:0
 """
 import argparse
 import os
@@ -22,26 +22,20 @@ import torch.nn.functional as F
 import yaml
 from torch_sparse import matmul as spmm
 
-from large_scale.ogbn_mag import build_mag_adjs, load_ogbn_mag, train_mag_one
+from large_scale.ogbn_mag import build_mag_adjs, eval_mag_checkpoint, load_ogbn_mag, train_mag_one
 from metrics import append_jsonl, parse_seeds, resolve_device
-
-MAG_VARIANTS = ('full', 'noOp', 'noCLIP', 'noBT', 'asym_2k', 'SIGN', 'SpaOnly', 'SpecOnly')
 
 
 def main():
     ap = argparse.ArgumentParser(description='SPHERE on million-node ogbn-mag.')
-    ap.add_argument('--variant', default='full', choices=MAG_VARIANTS)
     ap.add_argument('--seeds', default='0-4')
     ap.add_argument('--device', default='cuda:0')
     ap.add_argument('--data_root', default=os.path.join(REPO_ROOT, 'data'))
     ap.add_argument('--epochs', type=int, default=None)
+    ap.add_argument('--save_ckpt', default=None, help='Directory or .pt path to save trained weights')
+    ap.add_argument('--eval_ckpt', default=None, help='Path to a pretrained .pt checkpoint to evaluate')
     ap.add_argument('--out', default=None, help='Optional JSONL output file')
     cli = ap.parse_args()
-
-    with open(os.path.join(REPO_ROOT, 'configs', 'benchmarks.yaml')) as f:
-        cfg = dict(yaml.safe_load(f)['large_scale']['ogbn-mag'])
-    if cli.epochs is not None:
-        cfg['epochs'] = cli.epochs
 
     dev = resolve_device(cli.device)
     data = load_ogbn_mag(root=os.path.abspath(cli.data_root), device=dev)
@@ -60,16 +54,39 @@ def main():
             )
         )
 
+    if cli.eval_ckpt:
+        res = eval_mag_checkpoint(data, adjs_sym, cached_spa, cli.eval_ckpt, dev)
+        ev = res['back_snr2']
+        print(
+            f"[ogbn-mag ckpt(s{res['seed']})] "
+            f"Linear={ev['test_lin']*100:.2f} MLP={ev['test_mlp']*100:.2f} "
+            f"Sim@5={ev['sim@5']*100:.2f} Sim@10={ev['sim@10']*100:.2f}",
+            flush=True,
+        )
+        return
+
+    with open(os.path.join(REPO_ROOT, 'configs', 'benchmarks.yaml')) as f:
+        cfg = dict(yaml.safe_load(f)['large_scale']['ogbn-mag'])
+    if cli.epochs is not None:
+        cfg['epochs'] = cli.epochs
+
+    seeds = parse_seeds(cli.seeds)
     records = []
-    for s in parse_seeds(cli.seeds):
-        res = train_mag_one(data, adjs_row, adjs_sym, cached_spa, cli.variant, cfg, s, dev)
-        rec = dict(dataset='ogbn-mag', variant=cli.variant, seed=s, res=res)
+    for s in seeds:
+        ckpt_path = None
+        if cli.save_ckpt:
+            if cli.save_ckpt.endswith('.pt') and len(seeds) == 1:
+                ckpt_path = cli.save_ckpt
+            else:
+                ckpt_path = os.path.join(cli.save_ckpt, f'ogbn_mag_seed{s}.pt')
+        res = train_mag_one(data, adjs_row, adjs_sym, cached_spa, cfg, s, dev, save_ckpt_path=ckpt_path)
+        rec = dict(dataset='ogbn-mag', seed=s, res=res)
         records.append(rec)
         if cli.out:
             append_jsonl(cli.out, rec)
         ev = res['back_snr2']
         print(
-            f"[ogbn-mag {cli.variant:8s} s{s}] ({res['train_s']:5.1f}s) | "
+            f"[ogbn-mag s{s}] ({res['train_s']:5.1f}s) | "
             f"Linear={ev['test_lin']*100:.2f} MLP={ev['test_mlp']*100:.2f} "
             f"Sim@5={ev['sim@5']*100:.2f} Sim@10={ev['sim@10']*100:.2f}",
             flush=True,
@@ -85,7 +102,7 @@ def main():
         s5, s5_s = _ms('sim@5')
         s10, s10_s = _ms('sim@10')
         print(
-            f"\n==> ogbn-mag ({cli.variant}, n={len(records)}): "
+            f"\n==> ogbn-mag (n={len(records)}): "
             f"Linear={li:.2f}±{li_s:.2f}  MLP={ml:.2f}±{ml_s:.2f}  "
             f"Sim@5={s5:.2f}±{s5_s:.2f}  Sim@10={s10:.2f}±{s10_s:.2f}",
             flush=True,

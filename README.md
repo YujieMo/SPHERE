@@ -34,15 +34,12 @@ SPHERE/
 │   └── benchmarks.yaml        # Hyperparameters for all six benchmarks
 ├── scripts/
 │   ├── run_standard.sh        # Reproduce ACM, DBLP, Aminer, and IMDB
-│   ├── run_large_scale.sh     # Reproduce 64-relation Freebase and ogbn-mag
-│   └── run_ablations.sh       # Reproduce Table 5 ablations and robustness tests
+│   └── run_large_scale.sh     # Reproduce 64-relation Freebase and ogbn-mag
 ├── src/
 │   ├── sparse_compat.py       # Pure-PyTorch CSR fallback when torch-sparse is absent
 │   ├── shifts.py              # Symmetric bi-degree shifts & numerical symmetry/PSD checks
 │   ├── encoders.py            # Spatial encoder, M-SOS spectral filter, and SPHERE model
 │   ├── losses.py              # InfoNCE, Barlow Twins, and Rademacher operator regularizer
-│   ├── controls.py            # Controlled filter baselines (Sym-Indef, Asym-2K, SIGN)
-│   ├── perturbations.py       # Deterministic feature masking & symmetric edge deletion
 │   ├── metrics.py             # Evaluation (Linear/OvR, Sim@5/10, NMI/ARI) & scatter-ratio fusion
 │   ├── datasets/              # Unified loaders for ACM, DBLP, Aminer, and IMDB
 │   └── large_scale/           # Scalable Freebase & ogbn-mag loaders, models, and evaluators
@@ -78,6 +75,19 @@ pip install -r requirements.txt
 
 ## Dataset Preparation
 
+### Option A: One-Command Download (Recommended)
+
+The five packaged benchmarks (`ACM`, `DBLP`, `IMDB`, `Aminer`, `Freebase`) are provided in [GitHub Release `v1.0`](https://github.com/YujieMo/SPHERE/releases/tag/v1.0):
+
+```bash
+wget https://github.com/YujieMo/SPHERE/releases/download/v1.0/sphere_datasets.tar.gz
+tar -xzf sphere_datasets.tar.gz
+```
+
+`ogbn-mag` is downloaded automatically by OGB on the first run of `train_ogbn_mag.py`.
+
+### Option B: Manual Download from Original Sources
+
 Place benchmark datasets under `./data/` (or pass a custom path via `--data_root`):
 
 ```text
@@ -91,9 +101,9 @@ data/
 └── ogbn_mag/                  # Auto-downloaded by OGB on first run of train_ogbn_mag.py
 ```
 
-- **ACM, DBLP, IMDB, and Freebase**: Download from the [Heterogeneous Graph Benchmark (HGB)](https://github.com/THUDM/HGB) and extract each dataset folder into `data/`.
-- **Aminer**: Standard heterogeneous academic benchmark split; place the `raw/` files under `data/Aminer/raw/`.
-- **ogbn-mag**: Automatically downloaded via `ogb.nodeproppred.NodePropPredDataset('ogbn-mag')` on the first run of `train_ogbn_mag.py` and cached to `data/ogbn_mag_cache.pt`.
+- **ACM, DBLP, IMDB, and Freebase**: [Heterogeneous Graph Benchmark (HGB)](https://github.com/THUDM/HGB)
+- **Aminer**: [HeCo](https://github.com/liun-online/HeCo) / [HGMAE](https://github.com/yzhangegg/HGMAE)
+- **ogbn-mag**: [Open Graph Benchmark (OGB)](https://ogb.stanford.edu/docs/nodeprop/#ogbn-mag)
 
 ---
 
@@ -101,7 +111,7 @@ data/
 
 All benchmark hyperparameters are configured in [`configs/benchmarks.yaml`](configs/benchmarks.yaml).
 
-### 1. Standard Benchmarks (ACM, DBLP, Aminer, IMDB)
+### 1. Train from Scratch (Standard Benchmarks)
 
 ```bash
 # Run individual benchmarks across 5 random seeds (Tables 2, 3, and 7)
@@ -114,7 +124,7 @@ python train.py --dataset IMDB   --seeds 0-4 --device cuda:0 --check_psd
 bash scripts/run_standard.sh cuda:0 ./data
 ```
 
-### 2. Large-Scale Benchmarks (64-Relation Freebase & Million-Node ogbn-mag)
+### 2. Train from Scratch (Large-Scale Benchmarks)
 
 ```bash
 # 64-relation HGB-Freebase (180,098 nodes, Table 4)
@@ -127,23 +137,21 @@ python train_ogbn_mag.py --seeds 0-4 --device cuda:0 --data_root ./data
 bash scripts/run_large_scale.sh cuda:0 ./data
 ```
 
-### 3. Ablations and Robustness
+### 3. Evaluate Released Pretrained Checkpoints
+
+Download the best-seed pretrained weights for all six benchmarks from [GitHub Release `v1.0`](https://github.com/YujieMo/SPHERE/releases/tag/v1.0):
 
 ```bash
-# Spectral filter & loss ablations (Table 5)
-# Supported --variant values on standard benchmarks:
-#   full | noOp | B1_2K | exactT | sym_indef | asym_2k | SIGN | noCLIP | noBT | res4L | res6L | enum | hinge
-python train.py --dataset DBLP --variant asym_2k --seeds 0-4 --no_clustering
-python train.py --dataset DBLP --variant noOp    --seeds 0-4 --no_clustering
+wget https://github.com/YujieMo/SPHERE/releases/download/v1.0/sphere_checkpoints.tar.gz
+tar -xzf sphere_checkpoints.tar.gz
 
-# Feature masking & edge deletion robustness (feat50, feat80, edge50, edge80)
-python train.py --dataset ACM --perturb feat80 --seeds 0-4 --no_clustering
-
-# ogbn-mag ablations (SpaOnly, SpecOnly, asym_2k, SIGN, noCLIP, noBT, noOp)
-python train_ogbn_mag.py --variant asym_2k --seeds 0-4 --device cuda:0
+python train.py          --dataset ACM    --eval_ckpt checkpoints/ACM.pt      --device cuda:0 --check_psd
+python train.py          --dataset DBLP   --eval_ckpt checkpoints/DBLP.pt     --device cuda:0 --check_psd
+python train.py          --dataset Aminer --eval_ckpt checkpoints/Aminer.pt   --device cuda:0 --check_psd
+python train.py          --dataset IMDB   --eval_ckpt checkpoints/IMDB.pt     --device cuda:0 --check_psd
+python train_freebase.py                  --eval_ckpt checkpoints/Freebase.pt --device cuda:0
+python train_ogbn_mag.py                  --eval_ckpt checkpoints/ogbn_mag.pt --device cuda:0
 ```
-
-Any hyperparameter can also be overridden via `--set key=val` (e.g., `python train.py --dataset DBLP --set B=3 w_op=1.0`).
 
 ---
 
@@ -174,11 +182,11 @@ Results averaged over 5 random seeds (`0–4`) under the unified full-feature ev
 If you find this repository helpful in your research, please consider citing our work:
 
 ```bibtex
-@article{mo2026sphere,
-  title   = {Unifying Spatial and Spectral Perspectives for Self-Supervised Heterogeneous Graph Learning},
-  author  = {Mo, Yujie and Yang, Chenxu and Bo, Deyu and Zhu, Xiaofeng},
-  journal = {IEEE Transactions on Pattern Analysis and Machine Intelligence (TPAMI)},
-  year    = {2026}
+@misc{mo2026sphere,
+  title  = {Unifying Spatial and Spectral Perspectives for Self-Supervised Heterogeneous Graph Learning},
+  author = {Mo, Yujie and Yang, Chenxu and Bo, Deyu and Zhu, Xiaofeng},
+  year   = {2026},
+  note   = {Manuscript under review}
 }
 ```
 

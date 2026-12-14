@@ -14,6 +14,13 @@ from torch_sparse import SparseTensor, matmul as spmm
 from metrics import setup_seed
 
 
+def _torch_load(path):
+    kw = {'map_location': 'cpu'}
+    if 'weights_only' in inspect.signature(torch.load).parameters:
+        kw['weights_only'] = False
+    return torch.load(path, **kw)
+
+
 def _get_ogb_evaluator():
     try:
         from ogb.nodeproppred import Evaluator
@@ -35,10 +42,7 @@ def load_ogbn_mag(root='./data', device='cuda:0'):
     device = torch.device(device)
     cpath = os.path.join(root, 'ogbn_mag_cache.pt')
     if os.path.exists(cpath):
-        load_kw = {'map_location': 'cpu'}
-        if 'weights_only' in inspect.signature(torch.load).parameters:
-            load_kw['weights_only'] = False
-        d = torch.load(cpath, **load_kw)
+        d = _torch_load(cpath)
         d['feats'] = d['feats'].to(device)
         return d
 
@@ -90,7 +94,6 @@ def load_ogbn_mag(root='./data', device='cuda:0'):
         'IA': (v_ai.to(torch.int32), u_ai.to(torch.int32)),
     }
 
-    # Zero-leakage feature propagation from standardized paper Word2Vec features to A, F, I
     xp = torch.from_numpy(np.asarray(g['node_feat_dict']['paper'], dtype=np.float32))
     xp = (xp - xp.mean(0)) / (xp.std(0) + 1e-6)
     feats = torch.zeros((N, xp.shape[1]), dtype=torch.float32)
@@ -136,7 +139,7 @@ def load_ogbn_mag(root='./data', device='cuda:0'):
         test_idx=test_idx,
     )
     os.makedirs(root, exist_ok=True)
-    torch.save(out, os.path.join(root, 'ogbn_mag_cache.pt'))
+    torch.save(out, cpath)
     out['feats'] = feats.to(device)
     return out
 
@@ -218,79 +221,79 @@ class MAGSpatialEncoder(nn.Module):
         return (h_pp + h_pap + h_pfp) / 3.0
 
 
-class MAGMSOSBase(nn.Module):
-    """Memory-checkpointed contractive M-SOS spectral operator for million-node ogbn-mag."""
+class MAGMSOSEncoder(nn.Module):
+    """Memory-checkpointed contractive M-SOS spectral backbone + projection head for ogbn-mag."""
 
     def __init__(
         self,
-        in_dim,
-        hid_dim,
-        rel_meta,
-        out_dim=256,
+        in_dim=128,
+        rel_meta=None,
+        proj_dim=256,
         K=3,
         B=2,
-        mode='msos',
         gamma=0.90,
         init_rho=0.65,
-        beta_init=0.08,
-        beta_decay=0.7,
+        beta_init=0.25,
+        beta_decay=0.75,
         dropout=0.2,
-        in_drop=0.2,
+        in_drop=0.15,
     ):
         super().__init__()
         self.rels = sorted(rel_meta.keys())
         self.rev = [rel_meta[r][2] for r in self.rels]
         self.K = K
-        self.B = B if mode == 'msos' else 1
-        self.mode = mode
+        self.B = B
         self.in_drop = nn.Dropout(in_drop)
-        self.in_proj = nn.Linear(in_dim, hid_dim)
+        self.in_proj = nn.Linear(in_dim, in_dim)
         self.drop = nn.Dropout(dropout)
-        self.proj_head = nn.Sequential(
-            nn.Linear(hid_dim, out_dim),
-            nn.BatchNorm1d(out_dim),
-            nn.ReLU(),
-            nn.Linear(out_dim, out_dim),
-        )
 
         nr = len(self.rels)
         n_exact = 1 + nr
-        bound = np.sqrt(3.0 / n_exact)
-        T0 = np.random.uniform(-bound, bound, n_exact)
-        T0 = T0 / np.sum(np.abs(T0))
+        base = torch.full((n_exact,), 0.90 / max(1, n_exact - 1))
+        base[0] = 0.10
         coefs = []
         for b in range(self.B):
-            eps = np.random.uniform(-bound, bound, n_exact)
-            eps = eps / np.sum(np.abs(eps))
-            T = T0 + (0.0 if b == 0 else 0.25 * eps)
-            coefs.append((T / np.sum(np.abs(T))) / np.sqrt(self.B))
-        self.coef = nn.Parameter(torch.tensor(np.stack(coefs, 0), dtype=torch.float32))
+            eps = (torch.rand(n_exact) - 0.5) * (0.0 if b == 0 else 0.08 / max(1, n_exact - 1))
+            t = (base + eps).clamp(min=0.0)
+            coefs.append((t / t.sum()) / np.sqrt(self.B))
+        self.coef = nn.Parameter(torch.stack(coefs, dim=0))
 
-        if mode == 'msos':
-            d_out, d_in = {}, {}
-            for r in self.rels:
-                st, dt, _ = rel_meta[r]
-                d_out[st] = d_out.get(st, 0) + 1
-                d_in[dt] = d_in.get(dt, 0) + 1
-            stn = torch.tensor(
-                [1.0 / np.sqrt(d_out[rel_meta[r][0]] * d_in[rel_meta[r][1]]) for r in self.rels],
-                dtype=torch.float32,
-            )
-            self.register_buffer('_alpha_scale', float(gamma) * stn)
-            rho0 = torch.full((self.B, K, nr), float(init_rho))
-            self.alpha = nn.Parameter(torch.atanh(rho0.clamp(-0.95, 0.95)))
-        else:
-            self.register_buffer('_alpha_scale', None)
-            self.alpha = nn.Parameter(torch.full((self.B, K, nr), 1.0 / nr))
+        d_out, d_in = {}, {}
+        for r in self.rels:
+            st, dt, _ = rel_meta[r]
+            d_out[st] = d_out.get(st, 0) + 1
+            d_in[dt] = d_in.get(dt, 0) + 1
+        stn = torch.tensor(
+            [1.0 / np.sqrt(d_out[rel_meta[r][0]] * d_in[rel_meta[r][1]]) for r in self.rels],
+            dtype=torch.float32,
+        )
+        self.register_buffer('_alpha_scale', float(gamma) * stn)
+        rho0 = torch.full((self.B, K, nr), float(init_rho))
+        self.alpha = nn.Parameter(torch.atanh(rho0.clamp(-0.95, 0.95)))
 
         w = torch.tensor([float(beta_decay) ** k for k in range(K)], dtype=torch.float32)
         w = w * (float(beta_init) / (w.sum() * np.sqrt(self.B)))
         self.beta = nn.Parameter(w.view(1, K).repeat(self.B, 1))
 
+        self.in_scale = nn.Parameter(torch.tensor(0.15))
+        self.res_net = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(in_dim, in_dim),
+            nn.BatchNorm1d(in_dim),
+            nn.PReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(in_dim, in_dim),
+        )
+        self.out_alpha = nn.Parameter(torch.tensor(0.2))
+        self.proj_head = nn.Sequential(
+            nn.Linear(in_dim, proj_dim),
+            nn.BatchNorm1d(proj_dim),
+            nn.ReLU(),
+            nn.Linear(proj_dim, proj_dim),
+        )
+
     def _alpha_eff(self):
-        if self.mode == 'msos':
-            return torch.tanh(self.alpha) * self._alpha_scale.view(1, 1, -1)
-        return self.alpha
+        return torch.tanh(self.alpha) * self._alpha_scale.view(1, 1, -1)
 
     def _hop(self, adjs, names, coef, h, use_ckpt=False):
         def _fn(_h, _c):
@@ -325,49 +328,6 @@ class MAGMSOSBase(nn.Module):
             out = out + ob
         return out
 
-
-class MAGMSOSEncoder(MAGMSOSBase):
-    """Contractive M-SOS spectral backbone + projection head for ogbn-mag."""
-
-    def __init__(self, in_dim=128, rel_meta=None, proj_dim=256, K=3, B=2, dropout=0.2):
-        super().__init__(
-            in_dim,
-            in_dim,
-            rel_meta,
-            out_dim=proj_dim,
-            K=K,
-            B=B,
-            mode='msos',
-            beta_init=0.25,
-            beta_decay=0.75,
-            dropout=dropout,
-            in_drop=0.15,
-        )
-        with torch.no_grad():
-            n_exact = self.coef.shape[1]
-            base = torch.full((n_exact,), 0.90 / max(1, n_exact - 1))
-            base[0] = 0.10
-            for b in range(self.B):
-                eps = (torch.rand(n_exact) - 0.5) * (0.0 if b == 0 else 0.08 / max(1, n_exact - 1))
-                t = (base + eps).clamp(min=0.0)
-                self.coef[b] = (t / t.sum()) / np.sqrt(self.B)
-        self.in_scale = nn.Parameter(torch.tensor(0.15))
-        self.res_net = nn.Sequential(
-            nn.Dropout(dropout),
-            nn.Linear(in_dim, in_dim),
-            nn.BatchNorm1d(in_dim),
-            nn.PReLU(),
-            nn.Dropout(dropout),
-            nn.Linear(in_dim, in_dim),
-        )
-        self.out_alpha = nn.Parameter(torch.tensor(0.2))
-        self.proj_head = nn.Sequential(
-            nn.Linear(in_dim, proj_dim),
-            nn.BatchNorm1d(proj_dim),
-            nn.ReLU(),
-            nn.Linear(proj_dim, proj_dim),
-        )
-
     def forward(self, x, adjs, nP, use_ckpt=True):
         if use_ckpt and self.training:
 
@@ -400,85 +360,6 @@ def init_mag_msos_weights(spe, device, c0=0.0, beta_init=2.0):
         w = torch.tensor([0.75 ** k for k in range(spe.K)], dtype=torch.float32, device=device)
         w = w * (float(beta_init) / (w.sum() * np.sqrt(spe.B)))
         spe.beta.copy_(w.view(1, spe.K).repeat(spe.B, 1))
-
-
-def patch_mag_asym_2k(spe):
-    """Untie forward and adjoint factors: H = sum_b P_b^T Q_b (asymmetric non-PSD control)."""
-    with torch.no_grad():
-        c_p = spe.coef.detach().clone() * (1.0 + 0.3 * torch.randn_like(spe.coef))
-        c_p[:, 1:] = -c_p[:, 1:]
-        b_p = spe.beta.detach().clone() * (1.0 + 0.3 * torch.randn_like(spe.beta))
-        a_p = spe.alpha.detach().clone() + 0.25 * torch.randn_like(spe.alpha)
-    spe.coef_p = nn.Parameter(c_p)
-    spe.beta_p = nn.Parameter(b_p)
-    spe.alpha_p = nn.Parameter(a_p)
-
-    def _apply_asym(x, adjs, nP, use_ckpt=False):
-        alpha_q = spe._alpha_eff()
-        alpha_p = torch.tanh(spe.alpha_p) * spe._alpha_scale.view(1, 1, -1)
-        out = None
-        for b in range(spe.B):
-            yb = spe.coef[b, 0] * x + spe._hop(adjs, spe.rels, spe.coef[b, 1:], x, use_ckpt=use_ckpt)
-            h = x
-            for k in range(spe.K):
-                h = spe._hop(adjs, spe.rels, alpha_q[b, k], h, use_ckpt=use_ckpt)
-                yb = yb + spe.beta[b, k] * h
-            ob = spe.coef_p[b, 0] * yb + spe._hop(adjs, spe.rev, spe.coef_p[b, 1:], yb, use_ckpt=use_ckpt)
-            u = spe.beta_p[b, spe.K - 1] * yb
-            for k in range(spe.K - 1, 0, -1):
-                u = spe.beta_p[b, k - 1] * yb + spe._hop(adjs, spe.rev, alpha_p[b, k], u, use_ckpt=use_ckpt)
-            ob = ob + spe._hop(adjs, spe.rev, alpha_p[b, 0], u, use_ckpt=use_ckpt)
-            part = ob[:nP]
-            out = part if out is None else (out + part)
-        return out
-
-    spe.apply_op = _apply_asym
-
-
-class MAGSIGNSpe(nn.Module):
-    """Fixed precomputed K-hop uniform multi-relation feature bank (SIGN-style) for ogbn-mag."""
-
-    def __init__(self, in_dim=128, rel_meta=None, proj_dim=256, K=3, dropout=0.2):
-        super().__init__()
-        self.rels = sorted(rel_meta.keys())
-        self.K = K
-        self.ch_proj = nn.ModuleList([nn.Linear(in_dim, in_dim) for _ in range(K + 1)])
-        self.fuse = nn.Sequential(
-            nn.Linear(in_dim, in_dim),
-            nn.BatchNorm1d(in_dim),
-            nn.PReLU(),
-            nn.Dropout(dropout),
-            nn.Linear(in_dim, in_dim),
-        )
-        self.proj_head = nn.Sequential(
-            nn.Linear(in_dim, proj_dim),
-            nn.BatchNorm1d(proj_dim),
-            nn.ReLU(),
-            nn.Linear(proj_dim, proj_dim),
-        )
-        self._cached_hops = None
-
-    def precompute(self, x_all, adjs_sym, nP):
-        with torch.no_grad():
-            hops = [F.normalize(x_all[:nP].detach(), dim=1)]
-            h = x_all.detach()
-            for _ in range(self.K):
-                nxt = None
-                for r in self.rels:
-                    t = spmm(adjs_sym[r], h)
-                    nxt = t if nxt is None else (nxt + t)
-                h = nxt / max(1, len(self.rels))
-                hops.append(F.normalize(h[:nP].detach(), dim=1))
-            self._cached_hops = hops
-
-    def forward(self, x_all, adjs_sym, nP, use_ckpt=False):
-        if self._cached_hops is None:
-            self.precompute(x_all, adjs_sym, nP)
-        agg = sum(F.relu(self.ch_proj[k](self._cached_hops[k])) for k in range(self.K + 1)) / (
-            self.K + 1
-        )
-        h = F.normalize(self.fuse(agg), dim=1)
-        return self.proj_head(h), h
 
 
 def fast_clip_bt(
@@ -645,8 +526,62 @@ def eval_ssl_mag(emb_cpu, data, device, seed=0):
     )
 
 
-def train_mag_one(data, adjs_row, adjs_sym, cached_spa, variant, cfg, seed, device):
-    """Train and evaluate SPHERE or a controlled ablation on ogbn-mag for one random seed."""
+def evaluate_mag_models(spa, spe, data, adjs_sym, cached_spa, device, seed=0):
+    """Run inference, scatter-ratio fusion, and official OGB evaluation on ogbn-mag."""
+    nP, x_all = data['nP'], data['feats']
+    spa.eval()
+    spe.eval()
+    with torch.no_grad():
+        _, ha = spa(cached_spa)
+        _, he = spe(x_all, adjs_sym, nP, use_ckpt=False)
+        ha_l2 = F.normalize(ha.cpu(), dim=1)
+        he_l2 = F.normalize(he.cpu(), dim=1)
+    as_ = max(1.0, gpu_snr_proxy(ha_l2, device))
+    ae_ = max(1.0, gpu_snr_proxy(he_l2, device))
+    res = dict(
+        back_l2=eval_ssl_mag(torch.cat([ha_l2, he_l2], dim=1), data, device, seed=seed),
+        back_snr2=eval_ssl_mag(
+            torch.cat([(as_ ** 2) * ha_l2, (ae_ ** 2) * he_l2], dim=1), data, device, seed=seed
+        ),
+        as_ae=[float(as_), float(ae_)],
+    )
+    del ha, he, ha_l2, he_l2
+    if device.type == 'cuda':
+        torch.cuda.empty_cache()
+    return res
+
+
+def eval_mag_checkpoint(data, adjs_sym, cached_spa, ckpt_path, device):
+    """Load a pretrained ogbn-mag checkpoint and evaluate with official OGB Evaluator."""
+    device = torch.device(device)
+    ckpt = _torch_load(ckpt_path)
+    cfg = ckpt['config']
+    d_in = data['feats'].shape[1]
+    spa = MAGSpatialEncoder(
+        d_in, proj_dim=int(cfg['proj_dim']), dropout=float(cfg['dropout'])
+    ).to(device)
+    spe = MAGMSOSEncoder(
+        d_in,
+        rel_meta=data['rel_meta'],
+        proj_dim=int(cfg['proj_dim']),
+        K=int(cfg['K']),
+        B=int(cfg['B']),
+        dropout=float(cfg['dropout']),
+    ).to(device)
+    spa.load_state_dict(ckpt['spa_state_dict'])
+    spe.load_state_dict(ckpt['spe_state_dict'])
+    seed = int(ckpt.get('seed', 0))
+    res = evaluate_mag_models(spa, spe, data, adjs_sym, cached_spa, device, seed=seed)
+    res['seed'] = seed
+    res['train_s'] = 0.0
+    del spa, spe
+    if device.type == 'cuda':
+        torch.cuda.empty_cache()
+    return res
+
+
+def train_mag_one(data, adjs_row, adjs_sym, cached_spa, cfg, seed, device, save_ckpt_path=None):
+    """Train and evaluate SPHERE on ogbn-mag for one random seed."""
     setup_seed(seed)
     device = torch.device(device)
     N, nP = data['N'], data['nP']
@@ -667,91 +602,15 @@ def train_mag_one(data, adjs_row, adjs_sym, cached_spa, variant, cfg, seed, devi
     probe_m = int(cfg.get('probe_m', 8))
     c0 = float(cfg.get('c0', 0.0))
     beta_init = float(cfg.get('beta_init', 2.0))
-
-    if variant == 'SpaOnly':
-        spa = MAGSpatialEncoder(d_in, proj_dim=proj_dim, dropout=dropout).to(device)
-        opt = torch.optim.AdamW(spa.parameters(), lr=lr, weight_decay=wd)
-        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=lr * 0.1)
-        t0 = time.time()
-        for _ in range(epochs):
-            spa.train()
-            opt.zero_grad()
-            c1 = tuple(F.dropout(v, p=0.20, training=True) for v in cached_spa)
-            c2 = tuple(F.dropout(v, p=0.35, training=True) for v in cached_spa)
-            z1, _ = spa(c1)
-            z2, _ = spa(c2)
-            loss = fast_clip_bt(
-                z1, z2, batch_size=bs, n_chunks=n_chunks, temp=temp, w_clip=1.0, bt_w=cfg['w_bt'], bt_sample=bt_sample
-            )
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(spa.parameters(), 1.0)
-            opt.step()
-            sched.step()
-        if device.type == 'cuda':
-            torch.cuda.synchronize(device)
-        dt = time.time() - t0
-        spa.eval()
-        with torch.no_grad():
-            _, ha = spa(cached_spa)
-            ha_l2 = F.normalize(ha.cpu(), dim=1)
-        ev = eval_ssl_mag(ha_l2, data, device, seed=seed)
-        del spa, opt, sched, ha, ha_l2
-        return dict(back_snr2=ev, back_l2=ev, train_s=round(dt, 2))
-
-    if variant == 'SpecOnly':
-        spe = MAGMSOSEncoder(
-            d_in, rel_meta=data['rel_meta'], proj_dim=proj_dim, K=K, B=B, dropout=dropout
-        ).to(device)
-        init_mag_msos_weights(spe, device, c0=c0, beta_init=beta_init)
-        opt = torch.optim.AdamW(spe.parameters(), lr=lr, weight_decay=wd)
-        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=lr * 0.1)
-        t0 = time.time()
-        for _ in range(epochs):
-            spe.train()
-            opt.zero_grad()
-            with torch.no_grad():
-                x2 = F.dropout(x_all, p=0.35, training=True)
-                z2, _ = spe(x2, adjs_sym, nP, use_ckpt=False)
-                del x2
-            x1 = F.dropout(x_all, p=0.20, training=True)
-            z1, _ = spe(x1, adjs_sym, nP, use_ckpt=True)
-            del x1
-            loss = fast_clip_bt(
-                z1, z2, batch_size=bs, n_chunks=n_chunks, temp=temp, w_clip=1.0, bt_w=cfg['w_bt'], bt_sample=bt_sample
-            )
-            loss.backward()
-            del z1, z2, loss
-            torch.nn.utils.clip_grad_norm_(spe.parameters(), 1.0)
-            opt.step()
-            sched.step()
-        if device.type == 'cuda':
-            torch.cuda.synchronize(device)
-        dt = time.time() - t0
-        spe.eval()
-        with torch.no_grad():
-            _, he = spe(x_all, adjs_sym, nP, use_ckpt=False)
-            he_l2 = F.normalize(he.cpu(), dim=1)
-        ev = eval_ssl_mag(he_l2, data, device, seed=seed)
-        del spe, opt, sched, he, he_l2
-        return dict(back_snr2=ev, back_l2=ev, train_s=round(dt, 2))
-
-    w_clip = 0.0 if variant == 'noCLIP' else float(cfg['w_clip'])
-    bt_w = 0.0 if variant == 'noBT' else float(cfg['w_bt'])
-    w_op = 0.0 if variant in ('noOp', 'SIGN') else float(cfg['w_op'])
+    w_clip = float(cfg['w_clip'])
+    bt_w = float(cfg['w_bt'])
+    w_op = float(cfg['w_op'])
 
     spa = MAGSpatialEncoder(d_in, proj_dim=proj_dim, dropout=dropout).to(device)
-    if variant == 'SIGN':
-        spe = MAGSIGNSpe(
-            d_in, rel_meta=data['rel_meta'], proj_dim=proj_dim, K=K, dropout=dropout
-        ).to(device)
-        spe.precompute(x_all, adjs_sym, nP)
-    else:
-        spe = MAGMSOSEncoder(
-            d_in, rel_meta=data['rel_meta'], proj_dim=proj_dim, K=K, B=B, dropout=dropout
-        ).to(device)
-        init_mag_msos_weights(spe, device, c0=c0, beta_init=beta_init)
-        if variant == 'asym_2k':
-            patch_mag_asym_2k(spe)
+    spe = MAGMSOSEncoder(
+        d_in, rel_meta=data['rel_meta'], proj_dim=proj_dim, K=K, B=B, dropout=dropout
+    ).to(device)
+    init_mag_msos_weights(spe, device, c0=c0, beta_init=beta_init)
 
     params = list(spa.parameters()) + list(spe.parameters())
     opt = torch.optim.AdamW(params, lr=lr, weight_decay=wd)
@@ -792,25 +651,23 @@ def train_mag_one(data, adjs_row, adjs_sym, cached_spa, variant, cfg, seed, devi
         torch.cuda.max_memory_allocated(device) / (1024 ** 3) if device.type == 'cuda' else 0.0
     )
 
-    spa.eval()
-    spe.eval()
-    with torch.no_grad():
-        _, ha = spa(cached_spa)
-        _, he = spe(x_all, adjs_sym, nP, use_ckpt=False)
-        ha_l2 = F.normalize(ha.cpu(), dim=1)
-        he_l2 = F.normalize(he.cpu(), dim=1)
-    as_ = max(1.0, gpu_snr_proxy(ha_l2, device))
-    ae_ = max(1.0, gpu_snr_proxy(he_l2, device))
-    res = dict(
-        back_l2=eval_ssl_mag(torch.cat([ha_l2, he_l2], dim=1), data, device, seed=seed),
-        back_snr2=eval_ssl_mag(
-            torch.cat([(as_ ** 2) * ha_l2, (ae_ ** 2) * he_l2], dim=1), data, device, seed=seed
-        ),
-        as_ae=[float(as_), float(ae_)],
-        train_s=round(dt, 2),
-        peak_gib=round(peak_gib, 2),
-    )
-    del spa, spe, opt, sched, ha, he, ha_l2, he_l2
+    if save_ckpt_path:
+        os.makedirs(os.path.dirname(os.path.abspath(save_ckpt_path)), exist_ok=True)
+        torch.save(
+            dict(
+                dataset='ogbn-mag',
+                seed=int(seed),
+                config=dict(cfg),
+                spa_state_dict={k: v.detach().cpu() for k, v in spa.state_dict().items()},
+                spe_state_dict={k: v.detach().cpu() for k, v in spe.state_dict().items()},
+            ),
+            save_ckpt_path,
+        )
+
+    res = evaluate_mag_models(spa, spe, data, adjs_sym, cached_spa, device, seed=seed)
+    res['train_s'] = round(dt, 2)
+    res['peak_gib'] = round(peak_gib, 2)
+    del spa, spe, opt, sched
     if device.type == 'cuda':
         torch.cuda.empty_cache()
     return res

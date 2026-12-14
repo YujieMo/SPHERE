@@ -17,22 +17,21 @@ from torch.utils.checkpoint import checkpoint
 from torch_sparse import SparseTensor, matmul as spmm, mul, sum as sparsesum
 
 from metrics import l2_norm, scatter_snr, setup_seed
-from shifts import make_sym_adjs
+
+
+def _torch_load(path):
+    kw = {'map_location': 'cpu'}
+    if 'weights_only' in inspect.signature(torch.load).parameters:
+        kw['weights_only'] = False
+    return torch.load(path, **kw)
 
 
 def load_freebase(root='./data/Freebase', device='cuda:0', use_cache=True):
-    """Load HGB-Freebase with label-free 136-d structural features and official HGB splits.
-
-    Caches portable edge arrays and features to ``<root>/freebase_sphere_cache.pt`` so loading
-    works across both native ``torch_sparse`` and the pure-PyTorch CSR fallback.
-    """
+    """Load HGB-Freebase with label-free 136-d structural features and official HGB splits."""
     device = torch.device(device)
     cache_path = os.path.join(root, 'freebase_sphere_cache.pt')
     if use_cache and os.path.exists(cache_path):
-        load_kw = {'map_location': 'cpu'}
-        if 'weights_only' in inspect.signature(torch.load).parameters:
-            load_kw['weights_only'] = False
-        d = torch.load(cache_path, **load_kw)
+        d = _torch_load(cache_path)
         N = int(d['N'])
         adjs = {}
         for nm, (r, c) in d['edges'].items():
@@ -120,7 +119,6 @@ def load_freebase(root='./data/Freebase', device='cuda:0', use_cache=True):
             all_r.extend([us, vs])
             all_c.extend([vs, us])
 
-    # Label-free structural node features: [type one-hot | log-degree profile | 64-d global SVD]
     rr_all = np.concatenate(all_r)
     cc_all = np.concatenate(all_c)
     A_glob = sp.csr_matrix((np.ones(len(rr_all), dtype=np.float32), (rr_all, cc_all)), shape=(N, N))
@@ -139,7 +137,6 @@ def load_freebase(root='./data/Freebase', device='cuda:0', use_cache=True):
     deg_mat = deg_mat / (np.linalg.norm(deg_mat, axis=1, keepdims=True) + 1e-8)
     feats = torch.from_numpy(np.concatenate([onehot, deg_mat, svd_feat], axis=1))
 
-    # Official HGB splits (stratified 80/20 train/val from label.dat + official label.dat.test)
     tr_all_idx, tr_all_y = [], []
     with open(os.path.join(root, 'label.dat')) as f:
         for line in f:
@@ -197,30 +194,6 @@ def load_freebase(root='./data/Freebase', device='cuda:0', use_cache=True):
         feats=feats.to(device),
         splits=splits,
     )
-
-
-class FreebaseShallowSpatialEncoder(nn.Module):
-    """1-hop relation-aware spatial encoder targeting Book nodes."""
-
-    def __init__(self, in_dim, hid_dim, tgt_rels, dropout=0.2):
-        super().__init__()
-        self.tgt_rels = list(tgt_rels)
-        self.rel_lins = nn.ModuleList([nn.Linear(in_dim, hid_dim, bias=False) for _ in self.tgt_rels])
-        self.self_lin = nn.Linear(in_dim, hid_dim)
-        self.norm = nn.LayerNorm(hid_dim)
-        self.drop = nn.Dropout(dropout)
-        self.fc = nn.Sequential(
-            nn.Linear(hid_dim * 2, hid_dim), nn.ReLU(), nn.Dropout(dropout), nn.Linear(hid_dim, hid_dim)
-        )
-
-    def forward(self, x, adjs, n_tgt):
-        agg = 0
-        for lin, rname in zip(self.rel_lins, self.tgt_rels):
-            h = spmm(adjs[rname], x)[:n_tgt]
-            agg = agg + F.relu(lin(h))
-        agg = agg / len(self.tgt_rels)
-        s = F.relu(self.self_lin(x[:n_tgt]))
-        return self.norm(self.fc(self.drop(torch.cat([agg, s], dim=1))))
 
 
 class FreebaseSpatialEncoder(nn.Module):
@@ -290,8 +263,8 @@ class FreebaseSpatialEncoder(nn.Module):
         return agg2 / len(self.tgt_rels)
 
 
-class FreebaseMSOSBase(nn.Module):
-    """Contractive multi-branch sum-of-squares (M-SOS) spectral operator for 64-relation Freebase."""
+class FreebaseMSOSEncoder(nn.Module):
+    """Contractive multi-branch sum-of-squares (M-SOS) spectral encoder for 64-relation Freebase."""
 
     def __init__(
         self,
@@ -300,25 +273,25 @@ class FreebaseMSOSBase(nn.Module):
         rel_meta,
         K=4,
         B=2,
-        mode='msos',
         gamma=0.90,
         init_rho=0.65,
-        beta_init=0.08,
-        beta_decay=0.7,
-        dropout=0.2,
+        beta_init=0.12,
+        beta_decay=0.75,
+        dropout=0.25,
     ):
         super().__init__()
         self.rels = sorted(rel_meta.keys())
         self.rev = [rel_meta[r][2] for r in self.rels]
         self.K = K
-        self.B = B if mode == 'msos' else 1
-        self.mode = mode
+        self.B = B
         self.in_proj = nn.Linear(in_dim, hid_dim)
         self.drop = nn.Dropout(dropout)
+        self.out_norm = nn.LayerNorm(hid_dim)
         self.proj_head = nn.Sequential(
             nn.Linear(hid_dim, hid_dim),
-            nn.BatchNorm1d(hid_dim),
+            nn.LayerNorm(hid_dim),
             nn.ReLU(),
+            nn.Dropout(dropout),
             nn.Linear(hid_dim, hid_dim),
         )
 
@@ -335,31 +308,25 @@ class FreebaseMSOSBase(nn.Module):
             coefs.append((T / np.sum(np.abs(T))) / np.sqrt(self.B))
         self.coef = nn.Parameter(torch.tensor(np.stack(coefs, 0), dtype=torch.float32))
 
-        if mode == 'msos':
-            d_out, d_in = {}, {}
-            for r in self.rels:
-                st, dt, _ = rel_meta[r]
-                d_out[st] = d_out.get(st, 0) + 1
-                d_in[dt] = d_in.get(dt, 0) + 1
-            stn = torch.tensor(
-                [1.0 / np.sqrt(d_out[rel_meta[r][0]] * d_in[rel_meta[r][1]]) for r in self.rels],
-                dtype=torch.float32,
-            )
-            self.register_buffer('_alpha_scale', float(gamma) * stn)
-            rho0 = torch.full((self.B, K, nr), float(init_rho))
-            self.alpha = nn.Parameter(torch.atanh(rho0.clamp(-0.95, 0.95)))
-        else:
-            self.register_buffer('_alpha_scale', None)
-            self.alpha = nn.Parameter(torch.full((self.B, K, nr), 1.0 / nr))
+        d_out, d_in = {}, {}
+        for r in self.rels:
+            st, dt, _ = rel_meta[r]
+            d_out[st] = d_out.get(st, 0) + 1
+            d_in[dt] = d_in.get(dt, 0) + 1
+        stn = torch.tensor(
+            [1.0 / np.sqrt(d_out[rel_meta[r][0]] * d_in[rel_meta[r][1]]) for r in self.rels],
+            dtype=torch.float32,
+        )
+        self.register_buffer('_alpha_scale', float(gamma) * stn)
+        rho0 = torch.full((self.B, K, nr), float(init_rho))
+        self.alpha = nn.Parameter(torch.atanh(rho0.clamp(-0.95, 0.95)))
 
         w = torch.tensor([float(beta_decay) ** k for k in range(K)], dtype=torch.float32)
         w = w * (float(beta_init) / (w.sum() * np.sqrt(self.B)))
         self.beta = nn.Parameter(w.view(1, K).repeat(self.B, 1))
 
     def _alpha_eff(self):
-        if self.mode == 'msos':
-            return torch.tanh(self.alpha) * self._alpha_scale.view(1, 1, -1)
-        return self.alpha
+        return torch.tanh(self.alpha) * self._alpha_scale.view(1, 1, -1)
 
     @staticmethod
     def _norm(x):
@@ -396,173 +363,9 @@ class FreebaseMSOSBase(nn.Module):
 
     def forward(self, x, adjs, n_tgt):
         h0 = self.drop(self._norm(F.relu(self.in_proj(x))))
-        h = self.apply_op(h0, adjs, use_ckpt=True)[:n_tgt]
-        return self.proj_head(h)
-
-
-class FreebaseMSOSEncoder(FreebaseMSOSBase):
-    """Contractive M-SOS spectral encoder returning projection z_e and LayerNorm backbone h_e."""
-
-    def __init__(
-        self,
-        in_dim,
-        hid_dim,
-        rel_meta,
-        K=4,
-        B=2,
-        mode='msos',
-        gamma=0.90,
-        init_rho=0.65,
-        beta_init=0.12,
-        beta_decay=0.75,
-        dropout=0.25,
-    ):
-        super().__init__(
-            in_dim,
-            hid_dim,
-            rel_meta,
-            K=K,
-            B=B,
-            mode=mode,
-            gamma=gamma,
-            init_rho=init_rho,
-            beta_init=beta_init,
-            beta_decay=beta_decay,
-            dropout=dropout,
-        )
-        self.out_norm = nn.LayerNorm(hid_dim)
-        self.proj_head = nn.Sequential(
-            nn.Linear(hid_dim, hid_dim),
-            nn.LayerNorm(hid_dim),
-            nn.ReLU(),
-            nn.Dropout(dropout),
-            nn.Linear(hid_dim, hid_dim),
-        )
-
-    def forward(self, x, adjs, n_tgt):
-        h0 = self.drop(self._norm(F.relu(self.in_proj(x))))
         h = self.out_norm(self.apply_op(h0, adjs, use_ckpt=True)[:n_tgt])
         z = self.proj_head(h)
         return z, h
-
-
-class FreebaseSIGNSpe(nn.Module):
-    """Fixed precomputed K-hop uniform multi-relation feature bank (SIGN-style) for Freebase."""
-
-    def __init__(self, in_dim, hid, rel_meta, K=4, dropout=0.25):
-        super().__init__()
-        self.rels = sorted(rel_meta.keys())
-        self.K = K
-        self.ch_proj = nn.ModuleList([nn.Linear(in_dim, hid) for _ in range(K + 1)])
-        self.fuse = nn.Sequential(
-            nn.Linear(hid, hid),
-            nn.BatchNorm1d(hid),
-            nn.PReLU(),
-            nn.Dropout(dropout),
-            nn.Linear(hid, hid),
-        )
-        self.proj = nn.Sequential(
-            nn.Linear(hid, hid), nn.BatchNorm1d(hid), nn.ReLU(), nn.Linear(hid, hid)
-        )
-        self._cached_hops = None
-
-    def precompute(self, x, adjs, n_tgt):
-        with torch.no_grad():
-            hops = [x[:n_tgt].detach()]
-            h = x.detach()
-            for _ in range(self.K):
-                nxt = 0
-                for r in self.rels:
-                    nxt = nxt + spmm(adjs[r], h)
-                h = nxt / max(1, len(self.rels))
-                hops.append(h[:n_tgt].detach())
-            self._cached_hops = hops
-
-    def forward(self, x, adjs, n_tgt):
-        if self._cached_hops is None:
-            self.precompute(x, adjs, n_tgt)
-        agg = sum(F.relu(self.ch_proj[k](self._cached_hops[k])) for k in range(self.K + 1)) / (
-            self.K + 1
-        )
-        h = self.fuse(agg)
-        return self.proj(h), h
-
-
-def patch_fb_sym_indef(spe):
-    spe.branch_sign = nn.Parameter(
-        torch.tensor([1.0] + [-1.0] * (spe.B - 1), dtype=torch.float32, device=spe.coef.device)
-    )
-
-    def _apply_indef(x, adjs, use_ckpt=False):
-        alpha_eff = spe._alpha_eff()
-        out = 0
-        for b in range(spe.B):
-            yb = spe.coef[b, 0] * x + spe._hop(adjs, spe.rels, spe.coef[b, 1:], x, use_ckpt=use_ckpt)
-            h = x
-            for k in range(spe.K):
-                h = spe._hop(adjs, spe.rels, alpha_eff[b, k], h, use_ckpt=use_ckpt)
-                yb = yb + spe.beta[b, k] * h
-            ob = spe.coef[b, 0] * yb + spe._hop(adjs, spe.rev, spe.coef[b, 1:], yb, use_ckpt=use_ckpt)
-            u = spe.beta[b, spe.K - 1] * yb
-            for k in range(spe.K - 1, 0, -1):
-                u = spe.beta[b, k - 1] * yb + spe._hop(adjs, spe.rev, alpha_eff[b, k], u, use_ckpt=use_ckpt)
-            ob = ob + spe._hop(adjs, spe.rev, alpha_eff[b, 0], u, use_ckpt=use_ckpt)
-            out = out + spe.branch_sign[b] * ob
-        return out
-
-    spe.apply_op = _apply_indef
-
-
-def patch_fb_asym_2k(spe):
-    with torch.no_grad():
-        c_p = spe.coef.detach().clone() * (1.0 + 0.3 * torch.randn_like(spe.coef))
-        c_p[:, 1:] = -c_p[:, 1:]
-        b_p = spe.beta.detach().clone() * (1.0 + 0.3 * torch.randn_like(spe.beta))
-        a_p = spe.alpha.detach().clone() + 0.25 * torch.randn_like(spe.alpha)
-    spe.coef_p = nn.Parameter(c_p)
-    spe.beta_p = nn.Parameter(b_p)
-    spe.alpha_p = nn.Parameter(a_p)
-
-    def _apply_asym(x, adjs, use_ckpt=False):
-        alpha_q = spe._alpha_eff()
-        alpha_p = torch.tanh(spe.alpha_p) * spe._alpha_scale.view(1, 1, -1)
-        out = 0
-        for b in range(spe.B):
-            yb = spe.coef[b, 0] * x + spe._hop(adjs, spe.rels, spe.coef[b, 1:], x, use_ckpt=use_ckpt)
-            h = x
-            for k in range(spe.K):
-                h = spe._hop(adjs, spe.rels, alpha_q[b, k], h, use_ckpt=use_ckpt)
-                yb = yb + spe.beta[b, k] * h
-            ob = spe.coef_p[b, 0] * yb + spe._hop(adjs, spe.rev, spe.coef_p[b, 1:], yb, use_ckpt=use_ckpt)
-            u = spe.beta_p[b, spe.K - 1] * yb
-            for k in range(spe.K - 1, 0, -1):
-                u = spe.beta_p[b, k - 1] * yb + spe._hop(adjs, spe.rev, alpha_p[b, k], u, use_ckpt=use_ckpt)
-            ob = ob + spe._hop(adjs, spe.rev, alpha_p[b, 0], u, use_ckpt=use_ckpt)
-            out = out + ob
-        return out
-
-    spe.apply_op = _apply_asym
-
-
-def patch_fb_exact_t(spe, adjs_t):
-    def _apply_op_t(x, adjs, use_ckpt=False):
-        alpha_eff = spe._alpha_eff()
-        out = 0
-        for b in range(spe.B):
-            yb = spe.coef[b, 0] * x + spe._hop(adjs, spe.rels, spe.coef[b, 1:], x, use_ckpt=use_ckpt)
-            h = x
-            for k in range(spe.K):
-                h = spe._hop(adjs, spe.rels, alpha_eff[b, k], h, use_ckpt=use_ckpt)
-                yb = yb + spe.beta[b, k] * h
-            ob = spe.coef[b, 0] * yb + spe._hop(adjs_t, spe.rels, spe.coef[b, 1:], yb, use_ckpt=use_ckpt)
-            u = spe.beta[b, spe.K - 1] * yb
-            for k in range(spe.K - 1, 0, -1):
-                u = spe.beta[b, k - 1] * yb + spe._hop(adjs_t, spe.rels, alpha_eff[b, k], u, use_ckpt=use_ckpt)
-            ob = ob + spe._hop(adjs_t, spe.rels, alpha_eff[b, 0], u, use_ckpt=use_ckpt)
-            out = out + ob
-        return out
-
-    spe.apply_op = _apply_op_t
 
 
 def loss_clip_bt(za, zb, w_clip=1.0, w_bt=0.05, temp=0.8, batch_size=2048, n_chunks=8):
@@ -629,80 +432,67 @@ def check_sym_fb(spe, adjs, num_nodes, device):
     return float(se), float(mq)
 
 
-def train_freebase_one(fb, adjs_sym, variant, cfg, seed, device):
-    """Train and evaluate SPHERE or a controlled ablation on Freebase for one random seed."""
+def evaluate_freebase_models(spa, spe, fb, adjs_sym, device):
+    """Run inference, PSD verification, scatter-ratio fusion, and downstream probes on Freebase."""
+    N, n_tgt = fb['N'], fb['n_tgt']
+    spa.eval()
+    spe.eval()
+    sym_err, min_qf = check_sym_fb(spe, adjs_sym, N, device)
+    with torch.no_grad():
+        _, ha = spa(fb['feats'], fb['adjs'], n_tgt)
+        _, he = spe(fb['feats'], adjs_sym, n_tgt)
+        ha_np, he_np = ha.cpu().numpy(), he.cpu().numpy()
+
+    a_l2, b_l2 = l2_norm(ha_np), l2_norm(he_np)
+    as_, ae_ = max(1.0, scatter_snr(a_l2, 7)), max(1.0, scatter_snr(b_l2, 7))
+    r_l2 = eval_emb_full(np.concatenate([a_l2, b_l2], axis=1), fb['splits'])
+    r_snr2 = eval_emb_full(
+        np.concatenate([(as_ ** 2) * a_l2, (ae_ ** 2) * b_l2], axis=1), fb['splits']
+    )
+    return dict(
+        backbone_l2=r_l2,
+        backbone_snr2=r_snr2,
+        as_ae=[float(as_), float(ae_)],
+        sym_err=sym_err,
+        min_qf=min_qf,
+    )
+
+
+def eval_freebase_checkpoint(fb, adjs_sym, ckpt_path, device):
+    """Load a pretrained Freebase checkpoint and evaluate on official HGB splits."""
+    device = torch.device(device)
+    ckpt = _torch_load(ckpt_path)
+    cfg = ckpt['config']
+    spa = FreebaseSpatialEncoder(
+        fb['feats'].shape[1], cfg['hid'], fb['rel_meta'], dropout=cfg['dropout']
+    ).to(device)
+    spe = FreebaseMSOSEncoder(
+        fb['feats'].shape[1], cfg['hid'], fb['rel_meta'], K=cfg['K'], B=cfg['B'], dropout=cfg['dropout']
+    ).to(device)
+    spa.load_state_dict(ckpt['spa_state_dict'])
+    spe.load_state_dict(ckpt['spe_state_dict'])
+    res = evaluate_freebase_models(spa, spe, fb, adjs_sym, device)
+    res['seed'] = int(ckpt.get('seed', 0))
+    res['train_s'] = 0.0
+    del spa, spe
+    if device.type == 'cuda':
+        torch.cuda.empty_cache()
+    return res
+
+
+def train_freebase_one(fb, adjs_sym, cfg, seed, device, save_ckpt_path=None):
+    """Train and evaluate SPHERE on Freebase for one random seed."""
     setup_seed(seed)
     device = torch.device(device)
     N, n_tgt = fb['N'], fb['n_tgt']
     c = dict(cfg)
-    if variant == 'noOp':
-        c['w_op'] = 0.0
-    elif variant == 'noCLIP':
-        c['w_clip'] = 0.0
-    elif variant == 'noBT':
-        c['w_bt'] = 0.0
-    elif variant == 'B1K8':
-        c['B'] = 1
-        c['K'] = 8
 
-    # Standalone single-view ablations
-    if variant in ('SpaOnly', 'SpecOnly'):
-        tgt_rels = [r for r, (st, _, _) in sorted(fb['rel_meta'].items()) if st == 0]
-        if variant == 'SpaOnly':
-            enc = FreebaseShallowSpatialEncoder(fb['feats'].shape[1], 128, tgt_rels).to(device)
-            adjs_use = fb['adjs']
-        else:
-            enc = FreebaseMSOSBase(fb['feats'].shape[1], 128, fb['rel_meta'], K=c['K'], B=c['B']).to(device)
-            adjs_use = adjs_sym
-        opt = torch.optim.AdamW(enc.parameters(), lr=c['lr'], weight_decay=c.get('weight_decay', 1e-4))
-        t0 = time.time()
-        x = fb['feats']
-        for _ in range(c['epochs']):
-            enc.train()
-            opt.zero_grad()
-            x1 = F.dropout(x, p=0.20, training=True)
-            x2 = F.dropout(x, p=0.35, training=True)
-            z1 = enc(x1, adjs_use, n_tgt)
-            if variant == 'SpecOnly':
-                with torch.no_grad():
-                    z2 = enc(x2, adjs_use, n_tgt)
-            else:
-                z2 = enc(x2, adjs_use, n_tgt)
-            loss = loss_clip_bt(z1, z2, w_clip=1.0, w_bt=0.02, temp=0.5)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(enc.parameters(), 1.0)
-            opt.step()
-        if device.type == 'cuda':
-            torch.cuda.synchronize(device)
-        dt = time.time() - t0
-        enc.eval()
-        with torch.no_grad():
-            emb = enc(x, adjs_use, n_tgt).cpu().numpy()
-        ev = eval_emb_full(emb, fb['splits'])
-        del enc, opt
-        if device.type == 'cuda':
-            torch.cuda.empty_cache()
-        return dict(backbone_snr2=ev, backbone_l2=ev, train_s=round(dt, 2))
-
-    adjs_spe = fb['adjs'] if variant == 'exactT' else adjs_sym
     spa = FreebaseSpatialEncoder(
         fb['feats'].shape[1], c['hid'], fb['rel_meta'], dropout=c['dropout']
     ).to(device)
-    if variant == 'SIGN':
-        spe = FreebaseSIGNSpe(
-            fb['feats'].shape[1], c['hid'], fb['rel_meta'], K=c['K'], dropout=c['dropout']
-        ).to(device)
-        spe.precompute(fb['feats'], adjs_spe, n_tgt)
-    else:
-        spe = FreebaseMSOSEncoder(
-            fb['feats'].shape[1], c['hid'], fb['rel_meta'], K=c['K'], B=c['B'], dropout=c['dropout']
-        ).to(device)
-        if variant == 'exactT':
-            patch_fb_exact_t(spe, {k: v.t() for k, v in fb['adjs'].items()})
-        elif variant == 'sym_indef':
-            patch_fb_sym_indef(spe)
-        elif variant == 'asym_2k':
-            patch_fb_asym_2k(spe)
+    spe = FreebaseMSOSEncoder(
+        fb['feats'].shape[1], c['hid'], fb['rel_meta'], K=c['K'], B=c['B'], dropout=c['dropout']
+    ).to(device)
 
     params = list(spa.parameters()) + list(spe.parameters())
     opt = torch.optim.AdamW(params, lr=c['lr'], weight_decay=c.get('weight_decay', 1e-4))
@@ -719,14 +509,14 @@ def train_freebase_one(fb, adjs_sym, variant, cfg, seed, device):
         spe.train()
         opt.zero_grad()
         za, _ = spa(fb['feats'], fb['adjs'], n_tgt)
-        ze, _ = spe(fb['feats'], adjs_spe, n_tgt)
+        ze, _ = spe(fb['feats'], adjs_sym, n_tgt)
         loss = loss_clip_bt(za, ze, w_clip=c['w_clip'], w_bt=c['w_bt'], temp=c['temp'])
-        if variant != 'SIGN' and c['w_op'] > 0:
+        if c['w_op'] > 0:
             g = torch.Generator(device=device).manual_seed(seed * 100003 + ep * 997)
             Xi = torch.randint(0, 2, (N, m_probes), generator=g, device=device, dtype=torch.float32) * 2.0 - 1.0
             with torch.no_grad():
                 A = spa.apply_op(Xi, fb['adjs'], n_tgt)
-            B_op = spe.apply_op(Xi, adjs_spe, use_ckpt=True)[:n_tgt]
+            B_op = spe.apply_op(Xi, adjs_sym, use_ckpt=True)[:n_tgt]
             rho = (A * B_op).sum() / (A.norm() * B_op.norm() + 1e-8)
             loss = loss + c['w_op'] * (rho ** 2)
         loss.backward()
@@ -740,33 +530,24 @@ def train_freebase_one(fb, adjs_sym, variant, cfg, seed, device):
         torch.cuda.max_memory_allocated(device) / (1024 ** 2) if device.type == 'cuda' else 0.0
     )
 
-    spa.eval()
-    spe.eval()
-    sym_err, min_qf = (None, None)
-    if variant != 'SIGN':
-        sym_err, min_qf = check_sym_fb(spe, adjs_spe, N, device)
-    with torch.no_grad():
-        _, ha = spa(fb['feats'], fb['adjs'], n_tgt)
-        _, he = spe(fb['feats'], adjs_spe, n_tgt)
-        ha_np, he_np = ha.cpu().numpy(), he.cpu().numpy()
+    if save_ckpt_path:
+        os.makedirs(os.path.dirname(os.path.abspath(save_ckpt_path)), exist_ok=True)
+        torch.save(
+            dict(
+                dataset='Freebase',
+                seed=int(seed),
+                config=c,
+                spa_state_dict={k: v.detach().cpu() for k, v in spa.state_dict().items()},
+                spe_state_dict={k: v.detach().cpu() for k, v in spe.state_dict().items()},
+            ),
+            save_ckpt_path,
+        )
 
-    a_l2, b_l2 = l2_norm(ha_np), l2_norm(he_np)
-    as_, ae_ = max(1.0, scatter_snr(a_l2, 7)), max(1.0, scatter_snr(b_l2, 7))
-    r_l2 = eval_emb_full(np.concatenate([a_l2, b_l2], axis=1), fb['splits'])
-    r_snr2 = eval_emb_full(
-        np.concatenate([(as_ ** 2) * a_l2, (ae_ ** 2) * b_l2], axis=1), fb['splits']
-    )
+    res = evaluate_freebase_models(spa, spe, fb, adjs_sym, device)
+    res['train_s'] = round(dt, 2)
+    res['peak_mem_mib'] = round(peak_mib, 1)
 
-    del spa, spe, opt, sched, ha, he
+    del spa, spe, opt, sched
     if device.type == 'cuda':
         torch.cuda.empty_cache()
-
-    return dict(
-        backbone_l2=r_l2,
-        backbone_snr2=r_snr2,
-        as_ae=[float(as_), float(ae_)],
-        sym_err=sym_err,
-        min_qf=min_qf,
-        train_s=round(dt, 2),
-        peak_mem_mib=round(peak_mib, 1),
-    )
+    return res
