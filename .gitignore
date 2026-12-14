@@ -1,0 +1,29 @@
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Datasets and large binary caches
+data/
+dataset/
+dataset_large/
+*.pt
+*.pth
+*.npz
+*.npy
+*.pkl
+*.zip
+
+# Experiment outputs and logs
+outputs/
+runs/
+*.jsonl
+*.lock
+*.log
+
+# OS / editor metadata
+.DS_Store
+.vscode/
+.idea/

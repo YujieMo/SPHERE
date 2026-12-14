@@ -1,0 +1,157 @@
+# SPHERE benchmark hyperparameters across all six datasets.
+# Spectral filters operate over symmetrically bi-degree-normalized relation shifts.
+
+standard:
+  ACM:
+    K: 6
+    L: 2
+    B: 2
+    spa_layers: 1
+    hid_units: 256
+    hid_units2: 128
+    out_ft: 256
+    use_spa_proj: false
+    spe_emb_dim: 64
+    spe_hidden: 256
+    proj_dim: 64
+    spe_input_drop: 0.5
+    spe_dropout: 0.0
+    beta_init: 0.08
+    beta_decay: 0.7
+    gamma: 0.90
+    init_rho: 0.65
+    identity_init: true
+    lr: 0.001
+    wd: 0.0
+    epochs: 1000
+    patience: 30
+    grad_clip: 1.0
+    w_cploss: 1.0
+    w_align: 1.0
+    alpha_reg: 0.05
+    w_op: 2.0
+    clip_temp: 1.0
+
+  DBLP:
+    K: 6
+    L: 2
+    B: 2
+    spa_layers: 2
+    hid_units: 256
+    hid_units2: 512
+    out_ft: 512
+    use_spa_proj: false
+    spe_emb_dim: 64
+    spe_hidden: 256
+    proj_dim: 64
+    spe_input_drop: 0.8
+    spe_dropout: 0.1
+    beta_init: 0.08
+    beta_decay: 0.7
+    gamma: 0.90
+    init_rho: 0.65
+    identity_init: false
+    lr: 0.001
+    wd: 0.0
+    epochs: 150
+    patience: 30
+    grad_clip: 10000.0
+    w_cploss: 1.0
+    w_align: 1.0
+    alpha_reg: 1.0
+    w_op: 2.0
+    clip_temp: 1.0
+
+  Aminer:
+    K: 6
+    L: 2
+    B: 2
+    spa_layers: 1
+    hid_units: 256
+    hid_units2: 256
+    out_ft: 256
+    use_spa_proj: true
+    spe_emb_dim: 128
+    spe_hidden: 64
+    proj_dim: 64
+    spe_input_drop: 0.8
+    spe_dropout: 0.25
+    beta_init: 0.08
+    beta_decay: 0.7
+    gamma: 0.90
+    init_rho: 0.65
+    identity_init: false
+    lr: 0.004
+    wd: 0.0
+    epochs: 100
+    patience: 30
+    grad_clip: 1.0
+    w_cploss: 0.5
+    w_align: 1.0
+    alpha_reg: 0.10
+    w_op: 2.0
+    clip_temp: 1.0
+
+  IMDB:
+    K: 4
+    L: 2
+    B: 2
+    spa_layers: 2
+    hid_units: 256
+    hid_units2: 256
+    out_ft: 256
+    use_spa_proj: false
+    spe_emb_dim: 64
+    spe_hidden: 256
+    proj_dim: 64
+    spe_input_drop: 0.3
+    spe_dropout: 0.2
+    beta_init: 0.02
+    beta_decay: 0.7
+    gamma: 0.90
+    init_rho: 0.65
+    identity_init: false
+    lr: 0.001
+    wd: 0.0
+    epochs: 200
+    patience: 30
+    grad_clip: 1.0
+    w_cploss: 1.0
+    w_align: 1.0
+    alpha_reg: 0.02
+    w_op: 0.0
+    clip_temp: 0.5
+
+large_scale:
+  Freebase:
+    hid: 256
+    K: 4
+    B: 2
+    epochs: 120
+    lr: 0.001
+    weight_decay: 0.0001
+    w_clip: 1.0
+    w_bt: 0.05
+    w_op: 2.0
+    temp: 0.8
+    dropout: 0.25
+    probe_m: 16
+
+  ogbn-mag:
+    proj_dim: 256
+    K: 3
+    B: 2
+    epochs: 35
+    lr: 0.003
+    weight_decay: 0.0001
+    w_clip: 1.0
+    w_bt: 0.01
+    w_op: 2.0
+    temp: 0.5
+    dropout: 0.20
+    c0: 0.0
+    beta_init: 2.0
+    batch_size: 128
+    n_chunks: 32
+    bt_sample: 65536
+    probe_m: 8
