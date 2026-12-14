@@ -1,10 +1,10 @@
-# SPHERE: Unifying Spatial and Spectral Perspectives for Self-Supervised Heterogeneous Graph Learning
+# SPHERE: Self-Supervised Heterogeneous Graph Learning via Unified Spatial and Spectral Views
 
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-blue.svg)](https://www.python.org/)
 [![PyTorch 2.0+](https://img.shields.io/badge/PyTorch-2.0%2B-ee4c2c.svg)](https://pytorch.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-Official PyTorch implementation of **SPHERE** (*"Unifying Spatial and Spectral Perspectives for Self-Supervised Heterogeneous Graph Learning"*), by Yujie Mo, Chenxu Yang, Deyu Bo, and Xiaofeng Zhu.
+Official PyTorch implementation of **SPHERE** (*"Self-Supervised Heterogeneous Graph Learning via Unified Spatial and Spectral Views"*), by Yujie Mo, Chenxu Yang, Deyu Bo, and Xiaofeng Zhu.
 
 ---
 
@@ -114,7 +114,7 @@ All benchmark hyperparameters are configured in [`configs/benchmarks.yaml`](conf
 ### 1. Train from Scratch (Standard Benchmarks)
 
 ```bash
-# Run individual benchmarks across 5 random seeds (Tables 2, 3, and 7)
+# Run individual benchmarks across 5 random seeds (Tables 2, 3, and Fig. 3)
 python train.py --dataset ACM    --seeds 0-4 --device cuda:0 --check_psd
 python train.py --dataset DBLP   --seeds 0-4 --device cuda:0 --check_psd
 python train.py --dataset Aminer --seeds 0-4 --device cuda:0 --check_psd
@@ -159,7 +159,7 @@ python train_ogbn_mag.py                  --eval_ckpt checkpoints/ogbn_mag.pt --
 
 Results averaged over 5 random seeds (`0–4`) under the unified full-feature evaluation protocol reported in the paper:
 
-### Standard Benchmarks (Tables 2, 3, and 7)
+### Standard Benchmarks (Tables 2, 3, and Fig. 3)
 
 | Dataset | Macro-F1 (%) | Micro-F1 (%) | Sim@5 (%) | Sim@10 (%) | NMI (%) | ARI (%) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -183,7 +183,7 @@ If you find this repository helpful in your research, please consider citing our
 
 ```bibtex
 @misc{mo2026sphere,
-  title  = {Unifying Spatial and Spectral Perspectives for Self-Supervised Heterogeneous Graph Learning},
+  title  = {Self-Supervised Heterogeneous Graph Learning via Unified Spatial and Spectral Views},
   author = {Mo, Yujie and Yang, Chenxu and Bo, Deyu and Zhu, Xiaofeng},
   year   = {2026},
   note   = {Manuscript under review}

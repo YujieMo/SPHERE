@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproduce SPHERE main results on standard benchmarks (Tables 2, 3, and 7).
+# Reproduce SPHERE main results on standard benchmarks (Tables 2, 3, and Fig. 3).
 set -euo pipefail
 
 DEVICE="${1:-cuda:0}"

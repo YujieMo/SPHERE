@@ -1,1 +1,1 @@
-"""SPHERE: Unifying Spatial and Spectral Perspectives for Self-Supervised Heterogeneous Graph Learning."""
+"""SPHERE: Self-Supervised Heterogeneous Graph Learning via Unified Spatial and Spectral Views."""
