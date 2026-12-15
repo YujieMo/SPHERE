@@ -157,7 +157,7 @@ python train_ogbn_mag.py                  --eval_ckpt checkpoints/ogbn_mag.pt --
 
 ## Expected Results
 
-Results averaged over 5 random seeds (`0–4`) under the unified full-feature evaluation protocol reported in the paper:
+Results averaged over 5 random seeds (`0–4`) under the unified full-feature evaluation protocol reported in the paper (exact per-seed numbers on sparse `Aminer` may show minor variation across PyTorch/CUDA/RNG versions, while the released `checkpoints/Aminer.pt` reproduces `93.03%` Macro-F1 via `--eval_ckpt`):
 
 ### Standard Benchmarks (Tables 2, 3, and Fig. 3)
 
