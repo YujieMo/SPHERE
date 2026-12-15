@@ -88,7 +88,7 @@ standard:
     grad_clip: 1.0
     w_cploss: 0.5
     w_align: 1.0
-    alpha_reg: 0.10
+    alpha_reg: 0.50
     w_op: 2.0
     clip_temp: 1.0
 
